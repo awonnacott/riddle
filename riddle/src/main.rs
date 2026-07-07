@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use ab_glyph::FontRef;
 
-use fb::{BBox, SCREEN_H, SCREEN_W};
+use fb::{screen_h, screen_w, BBox};
 use surface::{Surface, BLACK, WHITE};
 
 const FONT_TTF: &[u8] = include_bytes!("../fonts/DancingScript.ttf");
@@ -119,12 +119,23 @@ fn run() -> std::io::Result<()> {
         surf.stride
     );
 
-    let mut pen_dev = match pen::PenDevice::open() {
-        Ok(p) => Some(p),
-        Err(e) => {
-            eprintln!("riddle: raw pen unavailable ({e}), falling back to qtfb pen events");
-            None
+    // In windowed (qtfb) mode, pen input comes from the qtfb server by
+    // default: those events arrive in canvas coordinates, so the shim handles
+    // digitizer scaling AND xochitl's screen rotation for us. The raw evdev
+    // digitizer (full pressure + the eraser tip, but fixed portrait mapping)
+    // is used in takeover mode, or on request via RIDDLE_RAW_PEN=1.
+    let want_raw_pen = takeover || std::env::var("RIDDLE_RAW_PEN").is_ok();
+    let mut pen_dev = if want_raw_pen {
+        match pen::PenDevice::open() {
+            Ok(p) => Some(p),
+            Err(e) => {
+                eprintln!("riddle: raw pen unavailable ({e}), falling back to qtfb pen events");
+                None
+            }
         }
+    } else {
+        eprintln!("riddle: using qtfb pen events (rotation-aware); set RIDDLE_RAW_PEN=1 for the raw digitizer");
+        None
     };
     // Takeover mode: touch is ours too; 5-finger tap = quit.
     let mut touch_dev = if takeover { touch::TouchDevice::open().ok() } else { None };
@@ -143,7 +154,7 @@ fn run() -> std::io::Result<()> {
     signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&sigterm))?;
 
     // Blank page.
-    surf.fill_rect(0, 0, SCREEN_W, SCREEN_H, WHITE);
+    surf.fill_rect(0, 0, screen_w(), screen_h(), WHITE);
     disp.update_all(surf.w, surf.h);
 
     // Warm the oracle now: pi loads Node + extensions + codex auth ONCE here,
@@ -377,8 +388,8 @@ fn run() -> std::io::Result<()> {
 
             State::Thinking { rx, pulse, blot_on } => match rx.try_recv() {
                 Ok(result) => {
-                    surf.fill_rect(SCREEN_W / 2 - 14, SCREEN_H / 2 - 14, 28, 28, WHITE);
-                    disp.update(SCREEN_W as i32 / 2 - 14, SCREEN_H as i32 / 2 - 14, 28, 28, true);
+                    surf.fill_rect(screen_w() / 2 - 14, screen_h() / 2 - 14, 28, 28, WHITE);
+                    disp.update(screen_w() as i32 / 2 - 14, screen_h() as i32 / 2 - 14, 28, 28, true);
                     // First streamed chunk: start writing now; keep the
                     // receiver so the rest of the reply can append itself.
                     let (text, rx) = match result {
@@ -393,7 +404,7 @@ fn run() -> std::io::Result<()> {
                 }
                 Err(mpsc::TryRecvError::Empty) => {
                     if pulse.elapsed() >= Duration::from_millis(600) {
-                        let (cx, cy) = (SCREEN_W as i32 / 2, SCREEN_H as i32 / 2);
+                        let (cx, cy) = (screen_w() as i32 / 2, screen_h() as i32 / 2);
                         if blot_on {
                             surf.fill_rect(cx as usize - 14, cy as usize - 14, 28, 28, WHITE);
                         } else {
@@ -521,11 +532,11 @@ fn run() -> std::io::Result<()> {
 /// Lay out reply text and produce screen-space strokes. `y_start` continues a
 /// streamed reply below its previous chunk; None places the first chunk.
 fn plan_reply(font: &FontRef, text: &str, y_start: Option<i32>) -> WritePlan {
-    let max_w = (SCREEN_W as i32 - 2 * MARGIN_X) as f32;
+    let max_w = (screen_w() as i32 - 2 * MARGIN_X) as f32;
     let lines = script::wrap(font, text, REPLY_PX, max_w);
     let line_h = (REPLY_PX * 1.25) as i32;
     let total_h = line_h * lines.len() as i32;
-    let mut y = y_start.unwrap_or(((SCREEN_H as i32 - total_h) / 3).max(60));
+    let mut y = y_start.unwrap_or(((screen_h() as i32 - total_h) / 3).max(60));
     let mut strokes = Vec::new();
     let mut region = BBox::empty();
     let mut seed = 0x1234u32;
@@ -538,7 +549,7 @@ fn plan_reply(font: &FontRef, text: &str, y_start: Option<i32>) -> WritePlan {
         let mut raster = script::rasterize_line(font, line_text, REPLY_PX);
         script::thin(&mut raster);
         let line_strokes = script::trace(&raster);
-        let x0 = (SCREEN_W as i32 - raster.width as i32) / 2;
+        let x0 = (screen_w() as i32 - raster.width as i32) / 2;
         let wobble = jitter();
         for s in line_strokes {
             let mapped: Vec<(i32, i32)> = s.iter().map(|&(sx, sy)| (x0 + sx, y + sy + wobble)).collect();

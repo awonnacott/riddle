@@ -8,11 +8,13 @@
 use std::io;
 use std::os::fd::RawFd;
 
-use crate::fb::{SCREEN_H, SCREEN_W};
+use crate::fb::{screen_h, screen_w};
 
-// Digitizer axis ranges on the Paper Pro ("Elan marker input").
-const DIGI_MAX_X: i32 = 11180;
-const DIGI_MAX_Y: i32 = 15340;
+// Fallback digitizer axis ranges (the Paper Pro's "Elan marker input"),
+// used only if the EVIOCGABS query fails; the kernel reports each device's
+// real ranges through evdev ABS info, which we read at open.
+const DIGI_MAX_X_FALLBACK: i32 = 11180;
+const DIGI_MAX_Y_FALLBACK: i32 = 15340;
 pub const MAX_PRESSURE: i32 = 4096;
 
 const EV_SYN: u16 = 0;
@@ -27,6 +29,19 @@ const BTN_TOOL_RUBBER: u16 = 321;
 const BTN_TOUCH: u16 = 330;
 
 const EVIOCGRAB: libc::c_ulong = 0x40044590;
+
+/// EVIOCGABS(code) = _IOR('E', 0x40 + code, struct input_absinfo[24 bytes]).
+const fn eviocgabs(code: u16) -> libc::c_ulong {
+    (2 << 30) | (24 << 16) | (0x45 << 8) | (0x40 + code as libc::c_ulong)
+}
+
+/// Query an evdev absolute axis's maximum; None if the ioctl fails.
+fn abs_max(fd: RawFd, code: u16) -> Option<i32> {
+    // struct input_absinfo: value, minimum, maximum, fuzz, flat, resolution.
+    let mut info = [0i32; 6];
+    let rc = unsafe { libc::ioctl(fd, eviocgabs(code), info.as_mut_ptr()) };
+    (rc == 0 && info[2] > 0).then_some(info[2])
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tool {
@@ -47,6 +62,9 @@ pub struct PenSample {
 
 pub struct PenDevice {
     fd: RawFd,
+    // Digitizer axis maxima, queried from the kernel at open.
+    max_x: i32,
+    max_y: i32,
     // Accumulated state between SYN_REPORTs.
     raw_x: i32,
     raw_y: i32,
@@ -69,9 +87,16 @@ impl PenDevice {
         if grab != 0 {
             eprintln!("riddle: warning: EVIOCGRAB failed ({}) — xochitl will also see the pen", io::Error::last_os_error());
         }
-        eprintln!("riddle: pen device {path} opened (grabbed: {})", grab == 0);
+        let max_x = abs_max(fd, ABS_X).unwrap_or(DIGI_MAX_X_FALLBACK);
+        let max_y = abs_max(fd, ABS_Y).unwrap_or(DIGI_MAX_Y_FALLBACK);
+        eprintln!(
+            "riddle: pen device {path} opened (grabbed: {}, range {max_x}x{max_y})",
+            grab == 0
+        );
         Ok(Self {
             fd,
+            max_x,
+            max_y,
             raw_x: 0,
             raw_y: 0,
             pressure: 0,
@@ -127,8 +152,8 @@ impl PenDevice {
                         if self.dirty {
                             self.dirty = false;
                             out.push(PenSample {
-                                x: self.raw_x * (SCREEN_W as i32 - 1) / DIGI_MAX_X,
-                                y: self.raw_y * (SCREEN_H as i32 - 1) / DIGI_MAX_Y,
+                                x: self.raw_x * (screen_w() as i32 - 1) / self.max_x,
+                                y: self.raw_y * (screen_h() as i32 - 1) / self.max_y,
                                 pressure: self.pressure,
                                 tool: self.tool,
                                 touching: self.touching,

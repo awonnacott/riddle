@@ -40,6 +40,7 @@ impl Display {
             let buf = client.framebuffer();
             let (ptr, len) = (buf.as_mut_ptr(), buf.len());
             let surface = Surface::new(ptr, len, 1620, 2160, 1620 * 2, PixFmt::Rgb565);
+            crate::fb::set_canvas(surface.w, surface.h);
             return Ok((Display::Qtfb(client), surface));
         }
 
@@ -57,6 +58,7 @@ impl Display {
                     return Err(io::Error::other("quill buffer null"));
                 }
                 let surface = Surface::new(ptr, stride * h, w, h, stride, PixFmt::Rgb32);
+                crate::fb::set_canvas(surface.w, surface.h);
                 Ok((Display::Quill, surface))
             }
         }
