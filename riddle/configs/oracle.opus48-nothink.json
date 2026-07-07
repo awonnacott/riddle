@@ -1,0 +1,9 @@
+{
+  "// what": "Claude Opus 4.8 with thinking off — the fastest first ink.",
+  "// note": "To try fast mode (up to 2.5x faster output, premium-priced, gated research preview) add \"speed\": \"fast\" to params and the header {\"anthropic-beta\": \"fast-mode-2026-02-01\"} — requires org access to fast mode.",
+  "params": {
+    "model": "claude-opus-4-8",
+    "max_tokens": 1024,
+    "thinking": {"type": "disabled"}
+  }
+}

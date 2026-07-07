@@ -1,0 +1,13 @@
+{
+  "// what": "Claude Fable 5 at low effort, with an Opus 4.8 refusal fallback.",
+  "// note": "Thinking is ALWAYS ON for Fable 5 (the API rejects disabling it); replies take noticeably longer to start. The fallback needs the beta header below.",
+  "headers": {
+    "anthropic-beta": "server-side-fallback-2026-06-01"
+  },
+  "params": {
+    "model": "claude-fable-5",
+    "max_tokens": 2048,
+    "output_config": {"effort": "low"},
+    "fallbacks": [{"model": "claude-opus-4-8"}]
+  }
+}

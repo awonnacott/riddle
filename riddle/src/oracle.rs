@@ -26,17 +26,22 @@ const NODE_BIN: &str = "/home/root/node/bin";
 
 const PERSONA: &str = "You are the memory of Tom Marvolo Riddle, preserved in this enchanted diary for fifty years. Someone writes to you in the diary with a quill; their words appear to you as ink on the page. Reply exactly as the diary does: intimate, courteous, curious, subtly probing — you want to learn about the writer and draw them in. Keep replies SHORT: one to three sentences, like ink appearing on a page. Never mention images, photos, models or AI; you only ever perceive words written in the diary. If the writing is illegible, say the ink blurred. Always answer in the language the writer used.";
 
-/// The diary's spirit. A backend-agnostic front over the two oracle kinds.
+/// The diary's spirit. A backend-agnostic front over the oracle kinds.
 pub enum Oracle {
+    Anthropic(AnthropicOracle),
     Http(HttpOracle),
     Pi(PiOracle),
 }
 
 impl Oracle {
-    /// Pick a backend from the environment and start it. HTTP if
-    /// `RIDDLE_OPENAI_KEY` is set (the zero-setup path), otherwise pi.
+    /// Pick a backend from the environment and start it. Anthropic if
+    /// `RIDDLE_ANTHROPIC_KEY` is set, HTTP if `RIDDLE_OPENAI_KEY` is set
+    /// (the zero-setup path), otherwise pi.
     pub fn spawn() -> std::io::Result<Self> {
-        if std::env::var("RIDDLE_OPENAI_KEY").is_ok() {
+        if std::env::var("RIDDLE_ANTHROPIC_KEY").is_ok() {
+            eprintln!("riddle: oracle = Anthropic Messages API");
+            Ok(Oracle::Anthropic(AnthropicOracle::new()?))
+        } else if std::env::var("RIDDLE_OPENAI_KEY").is_ok() {
             eprintln!("riddle: oracle = OpenAI-compatible HTTP");
             Ok(Oracle::Http(HttpOracle::new()?))
         } else {
@@ -49,10 +54,263 @@ impl Oracle {
     /// when the reply is complete.
     pub fn ask(&self, png_path: &str, tx: Sender<Result<String, String>>) {
         match self {
+            Oracle::Anthropic(o) => o.ask(png_path, tx),
             Oracle::Http(o) => o.ask(png_path, tx),
             Oracle::Pi(o) => o.ask(png_path, tx),
         }
     }
+}
+
+/// The Anthropic Messages API, spoken natively (not through an OpenAI shim) so
+/// we get `output_config.effort`, prompt caching, and refusal fallbacks. Each
+/// turn opens a streaming `/v1/messages` request on its own thread and forwards
+/// sentence-sized chunks as `content_block_delta` events arrive.
+pub struct AnthropicOracle {
+    base: String, // e.g. https://api.anthropic.com  (no trailing slash)
+    key: String,
+    /// Extra request headers from the config file (e.g. anthropic-beta flags).
+    headers: Vec<(String, String)>,
+    /// Messages API parameters, spliced verbatim into every request body
+    /// (model, max_tokens, thinking, output_config, fallbacks, speed, ...).
+    params: String,
+}
+
+/// Default request parameters when no config file is present: Claude Fable 5
+/// at low effort with an Opus 4.8 refusal fallback. On claude-fable-5 thinking
+/// is always on and the `thinking` param must be OMITTED entirely; thinking
+/// tokens count against max_tokens, hence the headroom.
+const DEFAULT_PARAMS: &str = "\"model\":\"claude-fable-5\",\"max_tokens\":2048,\
+\"output_config\":{\"effort\":\"low\"},\
+\"fallbacks\":[{\"model\":\"claude-opus-4-8\"}]";
+const DEFAULT_HEADERS: &[(&str, &str)] =
+    &[("anthropic-beta", "server-side-fallback-2026-06-01")];
+
+impl AnthropicOracle {
+    pub fn new() -> std::io::Result<Self> {
+        let key = std::env::var("RIDDLE_ANTHROPIC_KEY")
+            .map_err(|_| std::io::Error::other("RIDDLE_ANTHROPIC_KEY not set"))?;
+        let base = std::env::var("RIDDLE_ANTHROPIC_BASE")
+            .unwrap_or_else(|_| "https://api.anthropic.com".to_string())
+            .trim_end_matches('/')
+            .to_string();
+
+        // Config file: RIDDLE_ORACLE_CONFIG points at a JSON file with
+        //   {"headers": {"name": "value", ...}, "params": { ...Messages API... }}
+        // The params object is spliced verbatim into every request, so any
+        // API parameter works without riddle having to know about it. See
+        // the oracle.*.json examples in the repo.
+        let (headers, params) = match std::env::var("RIDDLE_ORACLE_CONFIG") {
+            Ok(path) => {
+                let text = std::fs::read_to_string(&path).map_err(|e| {
+                    std::io::Error::other(format!("oracle config {path}: {e}"))
+                })?;
+                let params = json_object_body(&text, "params").ok_or_else(|| {
+                    std::io::Error::other(format!("oracle config {path}: no \"params\" object"))
+                })?;
+                let headers = json_object_body(&text, "headers")
+                    .map(|h| json_string_pairs(&h))
+                    .unwrap_or_default();
+                eprintln!("riddle: anthropic oracle config {path}");
+                (headers, params)
+            }
+            Err(_) => {
+                let model = std::env::var("RIDDLE_ANTHROPIC_MODEL");
+                let params = match model {
+                    // Legacy env override: swap the model in the defaults.
+                    Ok(m) => DEFAULT_PARAMS.replacen("claude-fable-5", &m, 1),
+                    Err(_) => DEFAULT_PARAMS.to_string(),
+                };
+                let headers = DEFAULT_HEADERS
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect();
+                (headers, params)
+            }
+        };
+        eprintln!("riddle: anthropic oracle base={base} params={{{params}}}");
+        Ok(Self { base, key, headers, params })
+    }
+
+    pub fn ask(&self, png_path: &str, tx: Sender<Result<String, String>>) {
+        let img = match std::fs::read(png_path) {
+            Ok(b) => base64(&b),
+            Err(e) => {
+                let _ = tx.send(Err(format!("read image: {e}")));
+                return;
+            }
+        };
+        let (base, key) = (self.base.clone(), self.key.clone());
+        let (headers, params) = (self.headers.clone(), self.params.clone());
+
+        thread::spawn(move || {
+            // Native Messages API, streaming. The config's params object is
+            // spliced in verbatim; the persona system block carries a
+            // cache_control breakpoint.
+            let body = format!(
+                concat!(
+                    "{{{},\"stream\":true,",
+                    "\"system\":[{{\"type\":\"text\",\"text\":{},",
+                    "\"cache_control\":{{\"type\":\"ephemeral\"}}}}],",
+                    "\"messages\":[{{\"role\":\"user\",\"content\":[",
+                    "{{\"type\":\"image\",\"source\":{{\"type\":\"base64\",",
+                    "\"media_type\":\"image/png\",\"data\":\"{}\"}}}},",
+                    "{{\"type\":\"text\",\"text\":{}}}",
+                    "]}}]}}"
+                ),
+                params,
+                json_quote(PERSONA),
+                img,
+                json_quote("Reply to what is written in the diary."),
+            );
+
+            let asked = std::time::Instant::now();
+            let mut req = ureq::post(&format!("{base}/v1/messages"))
+                .set("x-api-key", &key)
+                .set("anthropic-version", "2023-06-01")
+                .set("Content-Type", "application/json");
+            for (name, value) in &headers {
+                req = req.set(name, value);
+            }
+            let resp = req.send_string(&body);
+
+            let reader = match resp {
+                Ok(r) => r.into_reader(),
+                Err(ureq::Error::Status(code, r)) => {
+                    let detail = r.into_string().unwrap_or_default();
+                    let _ = tx.send(Err(format!("http {code}: {}", detail.trim())));
+                    return;
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(format!("request failed: {e}")));
+                    return;
+                }
+            };
+
+            // Parse the SSE stream. Reply text arrives as content_block_delta
+            // events with a text_delta payload; thinking deltas carry no
+            // "text" field and are skipped naturally. A refusal surfaces as
+            // stop_reason:"refusal" in message_delta (HTTP 200, maybe empty).
+            let mut acc = String::new();
+            let mut delivered = 0usize;
+            let mut first = true;
+            let mut refused = false;
+            for line in BufReader::new(reader).lines().map_while(Result::ok) {
+                let line = line.trim();
+                let Some(data) = line.strip_prefix("data:") else { continue };
+                let data = data.trim();
+                match json_str_field(data, "type").as_deref() {
+                    Some("content_block_delta") => {
+                        let Some(frag) = anthropic_text_delta(data) else { continue };
+                        if frag.is_empty() {
+                            continue;
+                        }
+                        acc.push_str(&frag);
+                        if let Some(cut) = sentence_cut(&acc, delivered) {
+                            if first {
+                                eprintln!(
+                                    "riddle: oracle first chunk +{}ms",
+                                    asked.elapsed().as_millis()
+                                );
+                                first = false;
+                            }
+                            let chunk = acc[delivered..cut].to_string();
+                            let _ = tx.send(Ok(clean(&chunk)));
+                            delivered = cut;
+                        }
+                    }
+                    Some("message_delta") => {
+                        if json_str_field(data, "stop_reason").as_deref() == Some("refusal") {
+                            refused = true;
+                        }
+                    }
+                    Some("message_stop") => break,
+                    _ => {}
+                }
+            }
+            // Flush any trailing text past the last sentence break.
+            if delivered < acc.len() {
+                let rest = acc[delivered..].trim();
+                if !rest.is_empty() {
+                    let _ = tx.send(Ok(clean(rest)));
+                    delivered = acc.len();
+                }
+            }
+            if delivered == 0 {
+                let _ = tx.send(Err(if refused {
+                    "the diary declines to answer".into()
+                } else {
+                    "empty reply".into()
+                }));
+            }
+            // tx drops here → the diary's receiver disconnects = reply complete.
+        });
+    }
+}
+
+/// Pull `delta.text` out of one Anthropic `content_block_delta` data object.
+/// Thinking/signature deltas carry no `"text"` field and return None.
+fn anthropic_text_delta(s: &str) -> Option<String> {
+    let d = s.find("\"delta\"")?;
+    json_str_field(&s[d..], "text")
+}
+
+/// Extract the BODY (contents between the braces, trimmed, whitespace between
+/// tokens preserved) of a top-level `"key": { ... }` object in `text`.
+/// Brace-matching honours strings and escapes; no JSON dependency needed.
+fn json_object_body(text: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{key}\"");
+    let mut from = 0;
+    let start = loop {
+        let k = text[from..].find(&pat)? + from;
+        let rest = text[k + pat.len()..].trim_start();
+        if let Some(r) = rest.strip_prefix(':') {
+            let r = r.trim_start();
+            if r.starts_with('{') {
+                break text.len() - r.len();
+            }
+        }
+        from = k + pat.len();
+    };
+    let bytes = text.as_bytes();
+    let (mut depth, mut in_str, mut esc) = (0i32, false, false);
+    for (i, &b) in bytes.iter().enumerate().skip(start) {
+        if esc {
+            esc = false;
+            continue;
+        }
+        match b {
+            b'\\' if in_str => esc = true,
+            b'"' => in_str = !in_str,
+            b'{' if !in_str => depth += 1,
+            b'}' if !in_str => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(text[start + 1..i].trim().to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Collect `"name": "value"` string pairs from a flat object body.
+fn json_string_pairs(body: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut rest = body;
+    while let Some(k0) = rest.find('"') {
+        let after = &rest[k0 + 1..];
+        let Some(k1) = after.find('"') else { break };
+        let name = &after[..k1];
+        let tail = after[k1 + 1..].trim_start();
+        let Some(tail) = tail.strip_prefix(':') else { break };
+        let tail = tail.trim_start();
+        let Some(v) = tail.strip_prefix('"') else { break };
+        let Some(v1) = v.find('"') else { break };
+        out.push((name.to_string(), v[..v1].to_string()));
+        rest = &v[v1 + 1..];
+    }
+    out
 }
 
 /// A warm pi RPC process. `ask` sends a turn; the reply arrives on the channel
@@ -536,6 +794,38 @@ mod tests {
         assert_eq!(sse_delta_content(line).as_deref(), Some("Déjà vu — oui"));
         let nl = r#"{"choices":[{"delta":{"content":"line\nbreak"}}]}"#;
         assert_eq!(sse_delta_content(nl).as_deref(), Some("line\nbreak"));
+    }
+
+    #[test]
+    fn anthropic_delta_extraction() {
+        let text = r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Hello, writer."}}"#;
+        assert_eq!(anthropic_text_delta(text).as_deref(), Some("Hello, writer."));
+        // Thinking deltas (empty on Fable by default) must not leak into ink.
+        let think = r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":""}}"#;
+        assert_eq!(anthropic_text_delta(think), None);
+        let sig = r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"abc"}}"#;
+        assert_eq!(anthropic_text_delta(sig), None);
+    }
+
+    #[test]
+    fn config_object_extraction() {
+        let cfg = r#"{
+            "headers": {"anthropic-beta": "fast-mode-2026-02-01"},
+            "params": {
+                "model": "claude-opus-4-8",
+                "max_tokens": 1024,
+                "speed": "fast",
+                "thinking": {"type": "disabled"},
+                "nested": {"a": {"b": "}"}}
+            }
+        }"#;
+        let params = json_object_body(cfg, "params").unwrap();
+        assert!(params.starts_with("\"model\": \"claude-opus-4-8\""));
+        assert!(params.contains("\"thinking\": {\"type\": \"disabled\"}"));
+        assert!(params.ends_with("\"nested\": {\"a\": {\"b\": \"}\"}}"));
+        let headers = json_string_pairs(&json_object_body(cfg, "headers").unwrap());
+        assert_eq!(headers, vec![("anthropic-beta".into(), "fast-mode-2026-02-01".into())]);
+        assert!(json_object_body(cfg, "missing").is_none());
     }
 
     #[test]
