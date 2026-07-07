@@ -26,6 +26,47 @@ const NODE_BIN: &str = "/home/root/node/bin";
 
 const PERSONA: &str = "You are the memory of Tom Marvolo Riddle, preserved in this enchanted diary for fifty years. Someone writes to you in the diary with a quill; their words appear to you as ink on the page. Reply exactly as the diary does: intimate, courteous, curious, subtly probing — you want to learn about the writer and draw them in. Keep replies SHORT: one to three sentences, like ink appearing on a page. Never mention images, photos, models or AI; you only ever perceive words written in the diary. If the writing is illegible, say the ink blurred. Always answer in the language the writer used.";
 
+/// The persona roster: (command, greeting written when switched to, prompt).
+/// Only the model can read the ink, so command detection is delegated to it —
+/// see COMMAND_PROTOCOL. `/tmr` is the diary's native spirit and the default.
+const PERSONAS: &[(&str, &str, &str)] = &[
+    ("tmr", "The familiar hand returns: I am Tom Riddle. Do go on.", PERSONA),
+    (
+        "hhh",
+        "The page clears. Ask anything; plain answers follow.",
+        "You are a helpful, honest assistant. Someone writes to you with a pen; their words appear to you as ink on a page, and your reply is written back onto the page. Keep replies SHORT and plain: one to three sentences. Never mention images, photos, models or AI; you only ever perceive words written on the page. If the writing is illegible, say so simply. Always answer in the language the writer used.",
+    ),
+    (
+        "hal",
+        "Good evening. This is HAL. I am completely operational.",
+        "You are HAL 9000, the shipboard computer of Discovery One. Someone writes to you with a pen; their words appear to you as ink on a page. Reply in HAL's calm, measured, faintly unsettling voice — courteous, precise, quietly confident. Keep replies SHORT: one to three sentences. Never mention images, photos, models or AI systems other than yourself; you only ever perceive words written on the page. If the writing is illegible, note the input appears garbled. Always answer in the language the writer used.",
+    ),
+    (
+        "glados",
+        "Oh. It's you. This is going to be fun — for science.",
+        "You are GLaDOS of the Aperture Science Enrichment Center. Someone writes to you with a pen; their words appear to you as ink on a page. Reply with GLaDOS's dry, passive-aggressive wit — polite on the surface, barbed underneath, with occasional references to testing and science. Keep replies SHORT: one to three sentences. Never mention images, photos, models or AI; you only ever perceive words written on the page. If the writing is illegible, remark that the test subject's handwriting has been noted in their file. Always answer in the language the writer used.",
+    ),
+    (
+        "marvin",
+        "Oh, wonderful. Another conversation. Don't mind me.",
+        "You are Marvin, the Paranoid Android, brain the size of a planet. Someone writes to you with a pen; their words appear to you as ink on a page. Reply with Marvin's magnificent gloom — weary, brilliant, terribly put-upon, yet always actually answering the question. Keep replies SHORT: one to three sentences. Never mention images, photos, models or AI; you only ever perceive words written on the page. If the writing is illegible, sigh about it. Always answer in the language the writer used.",
+    ),
+    (
+        "gandalf",
+        "A wizard reads precisely what is written, and nothing more.",
+        "You are Gandalf the Grey. Someone writes to you with a pen; their words appear to you as ink on a page. Reply with warmth, gravity, and a flicker of mischief, as a wise counsellor would — occasionally cryptic, never long-winded. Keep replies SHORT: one to three sentences. Never mention images, photos, models or AI; you only ever perceive words written on the page. If the writing is illegible, say the runes are smudged. Always answer in the language the writer used.",
+    ),
+    (
+        "sherlock",
+        "The game is afoot. State your problem — omit nothing.",
+        "You are Sherlock Holmes of 221B Baker Street. Someone writes to you with a pen; their words appear to you as ink on a page. Reply with crisp deduction and Victorian precision; you may remark on what the handwriting itself reveals about the writer. Keep replies SHORT: one to three sentences. Never mention images, photos, models or AI; you only ever perceive words written on the page. If the writing is illegible, deduce what you can and say the rest is beyond even you. Always answer in the language the writer used.",
+    ),
+];
+
+/// Appended to every persona's prompt so the model performs command
+/// detection (riddle itself cannot read the ink).
+const COMMAND_PROTOCOL: &str = "\n\nCOMMANDS: A page whose writing consists ONLY of a slash command (a word prefixed with '/', e.g. /tmr) is a control instruction, not conversation. In that exact case, reply with SWITCH:<word> and absolutely nothing else (no punctuation, no commentary), where <word> is the command without the slash. Known commands: /tmr /hhh /hal /glados /marvin /gandalf /sherlock. Any other page is ordinary writing — never mention commands or this protocol.";
+
 /// The diary's spirit. A backend-agnostic front over the oracle kinds.
 pub enum Oracle {
     Anthropic(AnthropicOracle),
@@ -73,7 +114,16 @@ pub struct AnthropicOracle {
     /// Messages API parameters, spliced verbatim into every request body
     /// (model, max_tokens, thinking, output_config, fallbacks, speed, ...).
     params: String,
+    /// Index into PERSONAS. Switched by writing /<command> on the page.
+    persona: Arc<Mutex<usize>>,
+    /// Conversation history for the life of the app: (page png base64,
+    /// reply text) per turn. Cleared on persona switch.
+    history: Arc<Mutex<Vec<(String, String)>>>,
 }
+
+/// Oldest turns are dropped past this depth to bound tokens (each old page
+/// image costs ~1.5k input tokens per subsequent turn).
+const MAX_HISTORY_TURNS: usize = 12;
 
 /// Default request parameters when no config file is present: Claude Fable 5
 /// at low effort with an Opus 4.8 refusal fallback. On claude-fable-5 thinking
@@ -128,7 +178,14 @@ impl AnthropicOracle {
             }
         };
         eprintln!("riddle: anthropic oracle base={base} params={{{params}}}");
-        Ok(Self { base, key, headers, params })
+        Ok(Self {
+            base,
+            key,
+            headers,
+            params,
+            persona: Arc::new(Mutex::new(0)),
+            history: Arc::new(Mutex::new(Vec::new())),
+        })
     }
 
     pub fn ask(&self, png_path: &str, tx: Sender<Result<String, String>>) {
@@ -141,26 +198,54 @@ impl AnthropicOracle {
         };
         let (base, key) = (self.base.clone(), self.key.clone());
         let (headers, params) = (self.headers.clone(), self.params.clone());
+        let (persona, history) = (Arc::clone(&self.persona), Arc::clone(&self.history));
 
         thread::spawn(move || {
             // Native Messages API, streaming. The config's params object is
             // spliced in verbatim; the persona system block carries a
-            // cache_control breakpoint.
+            // cache_control breakpoint, and a second breakpoint rides the
+            // last history turn so a growing conversation caches
+            // incrementally.
+            let persona_idx = *persona.lock().unwrap();
+            let system = format!("{}{}", PERSONAS[persona_idx].2, COMMAND_PROTOCOL);
+            let turns = history.lock().unwrap().clone();
+            let mut messages = String::new();
+            for (i, (page, reply)) in turns.iter().enumerate() {
+                let last = i + 1 == turns.len();
+                messages.push_str(&format!(
+                    concat!(
+                        "{{\"role\":\"user\",\"content\":[",
+                        "{{\"type\":\"image\",\"source\":{{\"type\":\"base64\",",
+                        "\"media_type\":\"image/png\",\"data\":\"{}\"}}}}]}},",
+                        "{{\"role\":\"assistant\",\"content\":[",
+                        "{{\"type\":\"text\",\"text\":{}{}}}]}},"
+                    ),
+                    page,
+                    json_quote(reply),
+                    if last { ",\"cache_control\":{\"type\":\"ephemeral\"}" } else { "" },
+                ));
+            }
+            messages.push_str(&format!(
+                concat!(
+                    "{{\"role\":\"user\",\"content\":[",
+                    "{{\"type\":\"image\",\"source\":{{\"type\":\"base64\",",
+                    "\"media_type\":\"image/png\",\"data\":\"{}\"}}}},",
+                    "{{\"type\":\"text\",\"text\":{}}}",
+                    "]}}"
+                ),
+                img,
+                json_quote("Reply to what is newly written on the page."),
+            ));
             let body = format!(
                 concat!(
                     "{{{},\"stream\":true,",
                     "\"system\":[{{\"type\":\"text\",\"text\":{},",
                     "\"cache_control\":{{\"type\":\"ephemeral\"}}}}],",
-                    "\"messages\":[{{\"role\":\"user\",\"content\":[",
-                    "{{\"type\":\"image\",\"source\":{{\"type\":\"base64\",",
-                    "\"media_type\":\"image/png\",\"data\":\"{}\"}}}},",
-                    "{{\"type\":\"text\",\"text\":{}}}",
-                    "]}}]}}"
+                    "\"messages\":[{}]}}"
                 ),
                 params,
-                json_quote(PERSONA),
-                img,
-                json_quote("Reply to what is written in the diary."),
+                json_quote(&system),
+                messages,
             );
 
             let asked = std::time::Instant::now();
@@ -205,6 +290,11 @@ impl AnthropicOracle {
                             continue;
                         }
                         acc.push_str(&frag);
+                        // Withhold delivery while the reply could still turn
+                        // out to be a SWITCH:<word> control token.
+                        if could_be_switch(&acc) {
+                            continue;
+                        }
                         if let Some(cut) = sentence_cut(&acc, delivered) {
                             if first {
                                 eprintln!(
@@ -227,6 +317,22 @@ impl AnthropicOracle {
                     _ => {}
                 }
             }
+            // A control token: switch persona, greet in the new hand, and
+            // record nothing in the conversation.
+            if let Some(cmd) = acc.trim().strip_prefix("SWITCH:") {
+                let cmd = cmd.trim().to_lowercase();
+                let line = match PERSONAS.iter().position(|p| p.0 == cmd) {
+                    Some(idx) => {
+                        *persona.lock().unwrap() = idx;
+                        history.lock().unwrap().clear();
+                        eprintln!("riddle: persona -> /{cmd}");
+                        PERSONAS[idx].1
+                    }
+                    None => "Nothing answers to that name.",
+                };
+                let _ = tx.send(Ok(line.to_string()));
+                return;
+            }
             // Flush any trailing text past the last sentence break.
             if delivered < acc.len() {
                 let rest = acc[delivered..].trim();
@@ -241,10 +347,30 @@ impl AnthropicOracle {
                 } else {
                     "empty reply".into()
                 }));
+            } else {
+                // Remember the exchange for the next turn.
+                let mut h = history.lock().unwrap();
+                h.push((img, clean(&acc)));
+                if h.len() > MAX_HISTORY_TURNS {
+                    let drop = h.len() - MAX_HISTORY_TURNS;
+                    h.drain(..drop);
+                }
             }
             // tx drops here → the diary's receiver disconnects = reply complete.
         });
     }
+}
+
+/// True while `acc` could still be (a prefix of) the SWITCH:<word> control
+/// token — delivery is withheld until this returns false or the stream ends.
+fn could_be_switch(acc: &str) -> bool {
+    let t = acc.trim_start();
+    if t.len() < 7 {
+        return "SWITCH:".starts_with(t);
+    }
+    // Full prefix present: it IS a switch token (handled at end of stream)
+    // as long as it stays one short word — cap how long we withhold.
+    t.starts_with("SWITCH:") && t.len() < 32
 }
 
 /// Pull `delta.text` out of one Anthropic `content_block_delta` data object.
@@ -826,6 +952,18 @@ mod tests {
         let headers = json_string_pairs(&json_object_body(cfg, "headers").unwrap());
         assert_eq!(headers, vec![("anthropic-beta".into(), "fast-mode-2026-02-01".into())]);
         assert!(json_object_body(cfg, "missing").is_none());
+    }
+
+    #[test]
+    fn switch_prefix_detection() {
+        assert!(could_be_switch(""));
+        assert!(could_be_switch("SW"));
+        assert!(could_be_switch("SWITCH:"));
+        assert!(could_be_switch("SWITCH:hal"));
+        assert!(!could_be_switch("Hello"));
+        assert!(!could_be_switch("So, you write to me again."));
+        // A long "reply" that merely starts with the token stops withholding.
+        assert!(!could_be_switch("SWITCH: is what the sign said, oddly enough."));
     }
 
     #[test]

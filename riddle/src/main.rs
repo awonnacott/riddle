@@ -58,13 +58,14 @@ struct WritePlan {
 }
 
 fn main() {
-    // Hidden diagnostic: `riddle --oracle-test <image.png>` runs one oracle turn
-    // and prints the streamed chunks, then exits. Lets you verify your endpoint
-    // + key + model before ever launching the diary. No display needed.
+    // Hidden diagnostic: `riddle --oracle-test <image.png>...` runs one oracle
+    // turn PER IMAGE (in one process, so conversation memory and persona
+    // switches carry across them) and prints the streamed chunks, then exits.
+    // Lets you verify your endpoint + key + model before launching the diary.
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--oracle-test") {
-        let png = args.get(2).map(String::as_str).unwrap_or("/tmp/riddle-page.png");
-        std::process::exit(oracle_test(png));
+        let pngs = if args.len() > 2 { &args[2..] } else { &["/tmp/riddle-page.png".to_string()][..] };
+        std::process::exit(oracle_test(pngs));
     }
     if let Err(e) = run() {
         eprintln!("riddle: fatal: {e}");
@@ -72,7 +73,7 @@ fn main() {
     }
 }
 
-fn oracle_test(png: &str) -> i32 {
+fn oracle_test(pngs: &[String]) -> i32 {
     let o = match oracle::Oracle::spawn() {
         Ok(o) => o,
         Err(e) => {
@@ -80,6 +81,17 @@ fn oracle_test(png: &str) -> i32 {
             return 1;
         }
     };
+    for png in pngs {
+        eprintln!(">>> {png}");
+        let rc = oracle_turn(&o, png);
+        if rc != 0 {
+            return rc;
+        }
+    }
+    0
+}
+
+fn oracle_turn(o: &oracle::Oracle, png: &str) -> i32 {
     let (tx, rx) = mpsc::channel();
     let t0 = Instant::now();
     o.ask(png, tx);
